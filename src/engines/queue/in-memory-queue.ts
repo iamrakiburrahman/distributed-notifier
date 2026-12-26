@@ -1,4 +1,4 @@
-import { IQueueEngine, JobEnqueueOptions, NotificationJob, RetryPolicy } from '../../types/queue.js';
+import { IQueueEngine, JobEnqueueOptions, JobHandler, NotificationJob, RetryPolicy } from '../../types/queue.js';
 import { NotificationPayload } from '../../types/notification.js';
 import { MinHeap } from '../../utils/min-heap.js';
 import { calculateFullJitterBackoff } from '../../utils/backoff.js';
@@ -16,9 +16,12 @@ export class InMemoryQueueEngine implements IQueueEngine {
   // Binary Min-Heap: provides O(log N) scheduling operations
   private readonly heap = new MinHeap<InternalJobItem>();
   private isClosed = false;
-  private handler?: (payload: NotificationPayload) => Promise<void>;
+  private isTerminated = false;
+  private closePromise?: Promise<void>;
+  private onDrained?: () => void;
+  private handler?: JobHandler;
   private onJobFailed?: (job: NotificationJob, error: Error) => Promise<void>;
-  private activeConcurrency = 0;
+  private readonly activeJobs = new Set<InternalJobItem>();
   private readonly maxConcurrency: number;
   private readonly maxQueueSize: number;
   private timer: NodeJS.Timeout | null = null;
@@ -61,6 +64,7 @@ export class InMemoryQueueEngine implements IQueueEngine {
         attemptsMade: 0,
         maxAttempts: retryPolicy.maxAttempts,
         enqueuedAt: now,
+        state: options.state ?? { delivered: [] },
       },
       priorityScore,
       executeAt: now + delayMs,
@@ -74,22 +78,73 @@ export class InMemoryQueueEngine implements IQueueEngine {
     return jobId;
   }
 
-  public process(handler: (payload: NotificationPayload) => Promise<void>): void {
+  public process(handler: JobHandler): void {
     this.handler = handler;
     this.scheduleNextTick();
   }
 
   public async getPendingCount(): Promise<number> {
-    return this.heap.size() + this.activeConcurrency;
+    return this.heap.size() + this.activeJobs.size;
   }
 
-  public async close(): Promise<void> {
+  /**
+   * Graceful shutdown: runs everything that is due (including pending retries) and waits for
+   * active jobs. Memory does not survive the process, so jobs that cannot run in time are
+   * handed to the failure handler (DLQ) instead of being dropped silently.
+   */
+  public close(timeoutMs = 30000): Promise<void> {
+    this.closePromise ??= this.drain(timeoutMs);
+    return this.closePromise;
+  }
+
+  private async drain(timeoutMs: number): Promise<void> {
     this.isClosed = true;
+
+    // Jobs scheduled for the future will not become due during shutdown
+    const now = Date.now();
+    const runnable: InternalJobItem[] = [];
+    const notDue: InternalJobItem[] = [];
+    while (!this.heap.isEmpty()) {
+      const item = this.heap.pop()!;
+      const isFuture = item.job.attemptsMade === 0 && item.executeAt > now;
+      (isFuture || !this.handler ? notDue : runnable).push(item);
+    }
+    for (const item of runnable) {
+      this.heap.insert(item, this.getHeapKey(item));
+    }
+
+    if (runnable.length > 0 || this.activeJobs.size > 0) {
+      await new Promise<void>((resolve) => {
+        const deadline = setTimeout(resolve, Math.max(0, timeoutMs));
+        this.onDrained = () => {
+          clearTimeout(deadline);
+          resolve();
+        };
+        this.scheduleNextTick();
+      });
+    }
+
+    this.isTerminated = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.heap.clear();
+
+    for (const item of notDue) {
+      await this.reportFailure(item.job, new Error('Queue closed before the scheduled delivery time'));
+    }
+    for (const item of this.activeJobs) {
+      await this.reportFailure(
+        item.job,
+        new Error('Shutdown timed out while the job was running; it may have been delivered')
+      );
+    }
+    while (!this.heap.isEmpty()) {
+      await this.reportFailure(
+        this.heap.pop()!.job,
+        new Error('Shutdown timed out before the job could be delivered')
+      );
+    }
   }
 
   private getHeapKey(item: InternalJobItem): number {
@@ -98,15 +153,21 @@ export class InMemoryQueueEngine implements IQueueEngine {
   }
 
   private scheduleNextTick(): void {
-    if (this.isClosed || !this.handler) return;
+    if (this.isTerminated || !this.handler) return;
 
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
 
+    // All slots busy: the next job that finishes schedules the following tick
+    if (this.activeJobs.size >= this.maxConcurrency) return;
+
     const nextItem = this.heap.peek();
-    if (!nextItem) return;
+    if (!nextItem) {
+      if (this.activeJobs.size === 0) this.onDrained?.();
+      return;
+    }
 
     const now = Date.now();
     const delayMs = Math.max(0, nextItem.value.executeAt - now);
@@ -117,29 +178,30 @@ export class InMemoryQueueEngine implements IQueueEngine {
       this.timer = setTimeout(() => this.scheduleNextTick(), Math.min(delayMs, 30000));
     }
 
-    if (this.timer?.unref) {
+    // While draining, the timer has to keep the process alive until the queue is empty
+    if (!this.isClosed && this.timer?.unref) {
       this.timer.unref();
     }
   }
 
   private processAvailableJobs(): void {
-    if (this.isClosed || !this.handler) return;
+    if (this.isTerminated || !this.handler) return;
 
     const now = Date.now();
 
-    while (this.activeConcurrency < this.maxConcurrency && !this.heap.isEmpty()) {
+    while (this.activeJobs.size < this.maxConcurrency && !this.heap.isEmpty()) {
       const top = this.heap.peek();
       if (!top || top.value.executeAt > now) {
         break;
       }
 
       const item = this.heap.pop()!;
-      this.activeConcurrency++;
+      this.activeJobs.add(item);
 
       this.executeJob(item)
         .catch(() => {})
         .finally(() => {
-          this.activeConcurrency--;
+          this.activeJobs.delete(item);
           this.scheduleNextTick();
         });
     }
@@ -153,28 +215,44 @@ export class InMemoryQueueEngine implements IQueueEngine {
 
     try {
       if (this.handler) {
-        await this.handler(job.payload);
+        await this.handler(job.payload, {
+          id: job.id,
+          attempt: job.attemptsMade,
+          maxAttempts: job.maxAttempts,
+          enqueuedAt: job.enqueuedAt,
+          state: job.state ?? { delivered: [] },
+          saveState: async (state) => {
+            job.state = state;
+          },
+        });
       }
     } catch (err) {
+      // Shutdown timed out and this job has already been reported
+      if (this.isTerminated) return;
+
       const error = err instanceof Error ? err : new Error(String(err));
       // Retry with AWS Standard Full Jitter Exponential Backoff
       if (job.attemptsMade < job.maxAttempts) {
         const jitteredBackoffMs = calculateFullJitterBackoff(
           job.attemptsMade,
-          item.retryPolicy.backoffMs
+          item.retryPolicy.backoffMs,
+          undefined,
+          item.retryPolicy.backoffFactor
         );
         item.executeAt = Date.now() + Math.max(200, jitteredBackoffMs);
         this.heap.insert(item, this.getHeapKey(item));
       } else {
         // Retries exhausted: forward to failure handler (DLQ)
-        if (this.onJobFailed) {
-          try {
-            await this.onJobFailed(job, error);
-          } catch {
-            // Prevent unhandled rejection
-          }
-        }
+        await this.reportFailure(job, error);
       }
+    }
+  }
+
+  private async reportFailure(job: NotificationJob, error: Error): Promise<void> {
+    try {
+      await this.onJobFailed?.(job, error);
+    } catch (handlerErr) {
+      console.error(`Failure handler threw for job ${job.id}:`, handlerErr);
     }
   }
 }

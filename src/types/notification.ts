@@ -44,7 +44,7 @@ export interface NotificationPayload {
   variables?: Record<string, unknown>;
   idempotencyKey?: string;
   fallbackChannels?: NotificationChannel[];
-  scheduledAt?: Date;
+  scheduledAt?: Date;   // deliver at this time; a past time means immediately
   metadata?: Record<string, unknown>;
 }
 

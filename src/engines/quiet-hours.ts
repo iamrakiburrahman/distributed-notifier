@@ -29,7 +29,8 @@ export class QuietHoursEngine {
   public shouldSuppress(
     priority: NotificationPriority = 'NORMAL',
     recipientTimezone?: string,
-    recipientQuietHoursEnabled = true
+    recipientQuietHoursEnabled = true,
+    at: Date = new Date()
   ): QuietHoursCheckResult {
     if (!this.options.enabled || !recipientQuietHoursEnabled) {
       return { isQuietTime: false };
@@ -41,7 +42,7 @@ export class QuietHoursEngine {
     }
 
     const tz = recipientTimezone || this.options.defaultTimezone || 'UTC';
-    const now = new Date();
+    const now = at;
 
     const localHour = this.getLocalHour(now, tz);
     const isQuiet = this.isHourInQuietWindow(localHour, this.options.startHour, this.options.endHour);

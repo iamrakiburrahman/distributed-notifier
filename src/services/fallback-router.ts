@@ -17,7 +17,8 @@ export class FallbackRouter {
   public async deliverWithFallback(
     payload: NotificationPayload,
     targetChannels: NotificationChannel[],
-    fallbackChannels: NotificationChannel[] = []
+    fallbackChannels: NotificationChannel[] = [],
+    onDelivered?: (result: ChannelDeliveryResult) => Promise<void>
   ): Promise<{ results: ChannelDeliveryResult[]; isFallbackUsed: boolean }> {
     const results: ChannelDeliveryResult[] = [];
     let isFallbackUsed = false;
@@ -29,6 +30,7 @@ export class FallbackRouter {
       results.push(channelResult);
       if (channelResult.success) {
         anyPrimaryDelivered = true;
+        await onDelivered?.(channelResult);
       }
     }
 
@@ -40,6 +42,7 @@ export class FallbackRouter {
           const fallbackResult = await this.deliverToChannel(fallbackChannel, payload);
           results.push(fallbackResult);
           if (fallbackResult.success) {
+            await onDelivered?.(fallbackResult);
             break; // Stop at first successful fallback channel
           }
         }
@@ -68,7 +71,8 @@ export class FallbackRouter {
       try {
         const res = await provider.send(payload);
         if (res.success) {
-          return res;
+          // Retries rely on the channel, so do not trust custom providers to echo it
+          return { ...res, channel };
         }
         lastError = res.error || 'Provider returned unsuccessful result';
       } catch (err) {

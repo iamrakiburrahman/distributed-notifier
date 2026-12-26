@@ -1,4 +1,4 @@
-import { NotificationJob } from './queue.js';
+import { NotificationJob, RetryPolicy } from './queue.js';
 import { IProvider } from './provider.js';
 import { IDeduplicationEngine } from '../engines/deduplication.js';
 import { IRateLimiterEngine } from '../engines/rate-limiter.js';
@@ -34,7 +34,7 @@ export interface QuietHoursConfig {
 
 export interface DeadLetterConfig {
   enabled: boolean;
-  maxRetries: number;
+  maxRetries: number; // Retries after the first attempt (defaultRetryPolicy.maxAttempts wins if set)
   maxStored?: number; // e.g. 1000 items limit
   onDeadLetter?: (job: NotificationJob, error: Error) => void | Promise<void>;
 }
@@ -55,11 +55,10 @@ export interface NotifierConfig {
   digest?: Partial<DigestConfig>;
   maxConcurrency?: number;
   maxQueueSize?: number;
-  defaultRetryPolicy?: {
-    maxAttempts: number;
-    backoffMs: number;
-    backoffFactor: number;
-  };
+  /** Retry policy for queued deliveries. Default: 3 attempts, 1000ms backoff, factor 2 */
+  defaultRetryPolicy?: Partial<RetryPolicy>;
+  /** How long close() waits for running work before giving up. Default: 30000 */
+  shutdownTimeoutMs?: number;
   // Custom engine overrides if provided
   deduplicationEngine?: IDeduplicationEngine;
   rateLimiterEngine?: IRateLimiterEngine;

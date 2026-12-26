@@ -160,6 +160,7 @@ packages/distributed-notifier/
 │   ├── quiet-hours.test.ts         # Quiet hours unit tests
 │   ├── rate-limiter.test.ts        # Rate limiter unit tests
 │   ├── redis-distributed.test.ts   # Real Redis concurrency & BullMQ integration tests
+│   ├── reliability.test.ts         # Retry, idempotency, opt-out, scheduling & shutdown tests
 │   ├── stress-lifecycle.test.ts    # 1,000 notifications heap & shutdown tests
 │   ├── template-advanced.test.ts   # Advanced template engine tests
 │   └── traffic-shaper.test.ts      # Traffic shaper unit tests
@@ -381,6 +382,25 @@ sequenceDiagram
 
 ---
 
+**Retries for queued notifications** (`dispatch()` and `schedule()`):
+
+* Only the channels that failed are retried. A channel that was already delivered is not sent again.
+* The default is 3 attempts with exponential backoff. Change it with `defaultRetryPolicy`, or with `deadLetter.maxRetries` (retries after the first attempt).
+* `delivered` or `failed` is emitted once, after the last attempt.
+* When the attempts are used up, the undelivered channels go to the DLQ, even if another channel succeeded.
+* `sendSync()` makes a single attempt and returns the result to you. Failed channels are also recorded in the DLQ.
+* If nothing was delivered, the `idempotencyKey` is released so that you can send the notification again.
+
+```typescript
+const notifier = new Notifier({
+  maxConcurrency: 20, // Jobs processed in parallel per instance, in both modes (default: 10)
+  defaultRetryPolicy: { maxAttempts: 5, backoffMs: 1000, backoffFactor: 2 },
+  shutdownTimeoutMs: 30000, // How long close() waits for running work (default: 30000)
+});
+```
+
+---
+
 ### 5.6 Graceful Shutdown & Resource Lifecycle
 
 <p align="center">
@@ -393,11 +413,12 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     ShutdownStart(["notifier.close() Called"]) --> CheckClosed{"Already Closed?"}
-    CheckClosed -->|Yes| ReturnImmediate["Return Immediately (Idempotent)"]
+    CheckClosed -->|Yes| ReturnImmediate["Return the Same Shutdown Promise (Idempotent)"]
     CheckClosed -->|No| SetFlag["Mark isClosed = true"]
 
-    SetFlag --> StopDigest["Destroy Digest Timers"]
-    StopDigest --> CloseQueue["Close Queue & Disconnect Sockets"]
+    SetFlag --> WaitCalls["Wait for Running Calls"]
+    WaitCalls --> StopDigest["Flush Buffered Digests"]
+    StopDigest --> CloseQueue["Finish Active Jobs & Close Queue"]
     CloseQueue --> CloseDedupe["Disconnect Redis Deduplication"]
     CloseDedupe --> CloseRate["Disconnect Redis Rate Limiter"]
     CloseRate --> CloseDLQ["Disconnect Redis Dead Letter Queue"]
@@ -405,6 +426,11 @@ flowchart TD
     CloseProviders --> ShutdownComplete(["All Handles Cleaned Up Cleanly"])
 ```
 </details>
+
+`close()` waits up to `shutdownTimeoutMs` for running work. What happens to the remaining jobs depends on the mode:
+
+* **Redis mode**: waiting, delayed and retrying jobs stay in Redis for the next worker.
+* **Memory mode**: jobs that are due are delivered first. Jobs scheduled for later cannot outlive the process, so they are passed to the DLQ and `onDeadLetter`. Use Redis mode if scheduled notifications must survive a restart.
 
 ---
 
@@ -931,6 +957,51 @@ const results = await notifier.sendBulk(bulkPayloads, { concurrency: 10, async: 
 
 ---
 
+### 8.7.1 Scheduled Delivery (`schedule`)
+
+```typescript
+// Accepts a Date or a delay in milliseconds
+await notifier.schedule(
+  {
+    id: 'trial_ending_42',
+    recipient: { id: 'user_42', email: 'user@example.com' },
+    channels: ['email'],
+    templateId: 'trial-ending',
+    variables: { name: 'Rakib' },
+  },
+  new Date('2027-01-15T09:00:00Z')
+);
+```
+
+Validation, templates, opt-outs and deduplication are applied when you call `schedule()`. The rate limit is checked when the notification is due, and a limited notification is postponed rather than dropped. A time inside the recipient's quiet hours moves to the end of the quiet hours.
+
+---
+
+You can also set `scheduledAt` on the payload. `dispatch()`, `sendSync()` and `send()` then queue the notification for that time and return `QUEUED`. A time in the past means "send now", and the time passed to `schedule()` takes precedence.
+
+---
+
+### 8.7.2 Digests
+
+```typescript
+const notifier = new Notifier({ digest: { enabled: true, windowSeconds: 120 } });
+
+// Collected per recipient and sent as one "You have N updates" notification
+await notifier.dispatch({
+  id: 'like_1',
+  recipient: { id: 'user_42', pushTokens: ['token_abc'] },
+  channels: ['push'],
+  title: 'Karim liked your post',
+  metadata: { digestible: true },
+});
+```
+
+* Items with the same channels, fallback channels and webhook URL are combined. A single item is sent unchanged.
+* `HIGH` priority and scheduled notifications are never digested. The same applies to notifications delayed by quiet hours.
+* Items are buffered in process memory, also in Redis mode. `close()` sends them, but a crash loses the current window.
+
+---
+
 ### 8.8 Built-in Webhook Delivery (Slack, Discord, Custom APIs)
 
 The built-in `WebhookProvider` delivers structured JSON payloads directly over HTTP/HTTPS with automatic timeout safety and custom headers:
@@ -1067,6 +1138,9 @@ Run the complete test suite:
 ```bash
 # Run unit, integration, concurrency, and stress tests
 npm test
+
+# Redis tests use REDIS_URL (default: redis://localhost:6379) and are skipped if it is unreachable
+REDIS_URL=redis://:password@localhost:6379 npm test
 
 # Run TypeScript type check
 npm run typecheck

@@ -4,6 +4,8 @@ export interface IDeduplicationEngine {
   isDuplicate(key: string): Promise<boolean>;
   record(key: string): Promise<void>;
   checkAndRecord?(key: string): Promise<boolean>; // Returns true if DUPLICATE, false if accepted
+  /** Forgets a key so the notification can be sent again (it was accepted but never delivered) */
+  release?(key: string): Promise<void>;
   clear(): Promise<void>;
   close?(): Promise<void>;
 }
@@ -71,6 +73,10 @@ export class InMemoryDeduplicationEngine implements IDeduplicationEngine {
     if (isDupe) return true;
     await this.record(key);
     return false;
+  }
+
+  async release(key: string): Promise<void> {
+    this.store.delete(key);
   }
 
   async clear(): Promise<void> {
@@ -184,6 +190,11 @@ export class RedisDeduplicationEngine implements IDeduplicationEngine {
     // SET key 1 EX ttl NX returns 'OK' if key did not exist, null if it already exists
     const result = await client.set(this.getKey(key), '1', 'EX', this.ttlSeconds, 'NX');
     return result !== 'OK';
+  }
+
+  async release(key: string): Promise<void> {
+    const client = await this.getClient();
+    await client.del(this.getKey(key));
   }
 
   async clear(): Promise<void> {
